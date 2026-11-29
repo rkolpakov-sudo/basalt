@@ -334,7 +334,7 @@ if(BUILD_TESTING)
   target_link_libraries(inkling2_tokenizer_test PRIVATE tokenizer core)
   basalt_cpu_test(NAME inkling2_tokenizer_test COMMAND inkling2_tokenizer_test
                   ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/inkling2/ignore_merges.tsv
-                  ${CMAKE_CURRENT_SOURCE_DIR}/models/Inkling-2-Mini-NVFP4-DQ8.basalt)
+                  ${CMAKE_CURRENT_SOURCE_DIR}/models/Inkling-2-Mini-NVFP4-MX8.basalt)
   set_tests_properties(inkling2_tokenizer_test PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(inkling2_walk_test src/models/inkling2/walk_test.cpp src/models/inkling2/walk.cpp src/models/inkling2/pack.cpp)
   target_include_directories(inkling2_walk_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

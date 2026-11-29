@@ -20,7 +20,7 @@
     },
     {
       "alias": "Inkling-NVFP4",
-      "model": "models/Inkling-2-Mini-NVFP4-DQ8.basalt",
+      "model": "models/Inkling-2-Mini-NVFP4-MX8.basalt",
       "max-context": 131072,
       "kv": "fp8",
       "vision": "dynamic"
