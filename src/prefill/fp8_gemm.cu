@@ -6,7 +6,7 @@
 // (rows), each 64 tokens x 64 rows, ldmatrix fragments ping-ponged over the four k32 steps, one CTA per SM, the token
 // tiles fastest in the grid.  The activations are the mma's A (m16) and the weight rows its B (n8), so a thread's
 // accumulator pair is two adjacent weight rows of one token.  The mma is the block-scaled form with both scales 2^0 (the
-// plain e4m3 form accumulates at half rate on the RTX 5090); fp32 accumulation over K in order, the two scales applied
+// plain e4m3 form accumulates at half rate); fp32 accumulation over K in order, the two scales applied
 // with rounded multiplies once at the end, so a row's bits do not depend on the chunk length or the tile it falls in.
 // One product may span up to three weight matrices that share the activations (each with its own scale, output and
 // stride): their row tiles run in one grid.
@@ -186,6 +186,7 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
             cp16z(scale_s + threadIdx.x * 4, p.a_scale + t, min(max(p.ntok - t, 0), 4) * 4);
             asm volatile("cp.async.commit_group;" ::: "memory");
             asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncwarp();
         }
         const bool add = BF16 && p.epi == (int) Epilogue::AddBf16;
         const int fetch_at = max(first, p.k_tiles - FETCH_STAGES);

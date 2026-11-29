@@ -1,5 +1,6 @@
 // src/models/qwen35/adapter.cpp - the Qwen3.5-family dense hybrid (Qwen3.8-27B): registers the architecture, reads its
 // pack into the shared dense stack and hands out its sessions.
+#include "basalt/core/gpu_mem_info.hpp"
 #include "models/qwen35/adapter.hpp"
 
 #include "basalt/core/diag.hpp"
@@ -109,11 +110,11 @@ model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const d
     size_t main_free = 0, peer_free = 0, total = 0;
     {
         const core::OnDevice on(0);
-        cudaMemGetInfo(&main_free, &total);
+        basalt::core::gpu_mem_info(&main_free, &total);
     }
     {
         const core::OnDevice on(peer);
-        cudaMemGetInfo(&peer_free, &total);
+        basalt::core::gpu_mem_info(&peer_free, &total);
     }
     constexpr uint64_t kMargin = 512ull << 20;
     const uint64_t reserve = ((uint64_t) std::max(reserve_mib, 0) << 20) + kMargin;
@@ -150,7 +151,11 @@ public:
 
     model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override {
         if (std::string err; !dense::attach_drafter(*model_, err)) return {model::Status::Error, err};
-        if (stage_.device >= 0) core::log_prompt_split("basalt qwen35", {stage_});
+        if (stage_.device >= 0) {
+            std::string err;
+            if (!dense::warm_prompt_split(*model_, err)) return {model::Status::Error, err};
+            core::log_prompt_split("basalt qwen35", {stage_});
+        }
         for (int i = 0; i < std::max(req.sessions, 1); ++i) {
             std::string err;
             std::unique_ptr<model::ModelSession> s = dense::make_session(*model_, err);
@@ -280,7 +285,7 @@ private:
             d.present = true;
         }
         size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
+        basalt::core::gpu_mem_info(&free_b, &total_b);
         basalt::log::info("basalt qwen35", "%zu tensors, %.2f GiB on the GPU, %.2f GiB of embedding in page-locked RAM; "
                           "%.2f GiB free", n_tensors_, (double) dev_bytes_ / 1073741824.0, (double) tensor_payload_bytes(*te) / 1073741824.0,
                           (double) free_b / 1073741824.0);
@@ -663,6 +668,7 @@ public:
     PreTokenizer pretokenizer() const override { return {"qwen35", program::tokenizer::pretok_qwen35}; }
     model::TokenNames token_names() const override { return program::qwen_token_names(); }
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
+    int max_slots() const override { return dense::kBatch; }   // rows of a batch window
     program::GpuModes gpu_modes() const override { return {2, 2, 0}; }   // peer: one prompt stage; split: the layer stage
 
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {
@@ -719,7 +725,7 @@ private:
         const core::Json* t = file.meta().get("tensors");
         return t != nullptr && (t->get("mtp.fc.weight") != nullptr || t->get("dflash.fc.0.weight") != nullptr);
     }
-    const char* model_name() const override { return "Qwen3.8-27B"; }
+    const char* model_name(const core::Json&) const override { return "Qwen3.8-27B"; }
 };
 
 }  // namespace

@@ -7,6 +7,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
@@ -363,6 +364,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         const basalt::model::ModelDesc desc = adapter->describe(model_gguf);
         g_n_vocab = desc.n_vocab;
         basalt::model::Started started;
+        const basalt::core::GpuLeftRunningExit left_running;
         basalt::model::LoadRequest lreq;
         lreq.paths = o.native_shards;
         lreq.diag_dump = o.diag_dump;
@@ -402,9 +404,11 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.draft_experts = o.draft_experts;
         lreq.diag_tier_frozen = o.diag_tier_frozen;
         lreq.kv = o.kv;
+        lreq.ple_io = o.ple_io;
         lreq.rope = o.rope;
         lreq.route = o.route;
         lreq.kv_resident = o.kv_resident;
+        lreq.kv_pool = o.kv_pool;
         lreq.diag_rows = o.diag_rows;
         const basalt::model::Result r = adapter->start(lreq, started);
         if (!r.ok() || started.sessions.empty()) return fatal_start_error(r.message);
