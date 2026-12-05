@@ -55,7 +55,7 @@ function Stop-Server {
 function New-StartupInfo([int]$show) {
     # a CIM instance with its properties set at creation: a ClientOnly object has no settable props
     return New-CimInstance -ClassName Win32_ProcessStartup -Namespace root/cimv2 -ClientOnly `
-        -Property @{ ShowWindow = [uint16]$show }    # 7 = minimized, shown without taking focus
+        -Property @{ ShowWindow = [uint16]$show }    # 0 = hidden console; 9 = SW_RESTORE, to show it again
 }
 
 function Invoke-WmiCreate([string]$command, [int]$show) {
@@ -68,15 +68,27 @@ function Invoke-WmiCreate([string]$command, [int]$show) {
     return $res.ProcessId
 }
 
+function Show-ServerWindow([int]$procId) {
+    # the console starts hidden (ShowWindow 0); on a failed start bring it back so the
+    # startup error is readable. The type may already exist from an earlier run.
+    try {
+        try {
+            Add-Type -Namespace BasaltCtl -Name User32 -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);'
+        } catch { }
+        $h = (Get-Process -Id $procId -ErrorAction Stop).MainWindowHandle
+        if ($h -ne 0) { [BasaltCtl.User32]::ShowWindow($h, 9) | Out-Null }
+    } catch { }
+}
+
 function Start-Server {
     if (Test-Running) {
         Write-Line '[Basalt] The server is already running.'
     } else {
         if (-not (Test-Path $Engine)) { throw "not found: $Engine" }
         Write-Line '[Basalt] Starting the server; no model loads at startup - pick one in the web UI or let the first request load it...'
-        # a minimized console, shown without stealing focus from the window you are working in
+        # a hidden console: the web UI shows the same information, no window to distract
         $cmd = "cmd /c cd /d `"$Root`" && `"$Engine`" serve --config `"$Config`""
-        Invoke-WmiCreate $cmd 7 | Out-Null
+        $script:ServerPid = Invoke-WmiCreate $cmd 0
     }
     $deadline = (Get-Date).AddSeconds($WaitSeconds)
     while ((Get-Date) -lt $deadline) {
@@ -87,7 +99,8 @@ function Start-Server {
         }
         Start-Sleep -Seconds 2
     }
-    Write-Line "[Basalt] No answer after $WaitSeconds s. See the minimized 'Basalt' engine window for the reason."
+    if ($script:ServerPid) { Show-ServerWindow $script:ServerPid }   # the hidden console, with the reason
+    Write-Line "[Basalt] No answer after $WaitSeconds s. The engine window has been restored with the reason."
     return $false
 }
 
