@@ -16,7 +16,7 @@ from unittest import mock
 from serve.local import api, catalog, downloader, logs, state
 
 INKLING = "jesdga/Inkling-2-Mini-Basalt"
-PACK = "Inkling-2-Mini-NVFP4-DQ8.basalt"
+PACK = "Inkling-2-Mini-NVFP4-MX8.basalt"
 SHA = "f" * 64                     # the pack's hash, as the listing reports it
 GIB = 2 ** 30
 
@@ -156,7 +156,7 @@ class WhatIsOnDisk(unittest.TestCase):
         self.config([{"model": "models/Other.basalt", "alias": "Other"}])
         rows = catalog.installed()
         by_name = {r["name"]: r for r in rows}
-        self.assertEqual([r["name"] for r in rows], ["Inkling-2-Mini-NVFP4-DQ8.basalt", "Other.basalt"])
+        self.assertEqual([r["name"] for r in rows], ["Inkling-2-Mini-NVFP4-MX8.basalt", "Other.basalt"])
         self.assertTrue(by_name["Other.basalt"]["in_config"])
         self.assertEqual(by_name["Other.basalt"]["entry"]["alias"], "Other")
         self.assertFalse(by_name[PACK]["in_config"])
