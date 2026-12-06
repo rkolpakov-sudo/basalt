@@ -69,6 +69,14 @@ REPOS = (
                 "дороже при очень длинных промптах.",
         "entry": {"max-context": 131072, "kv": "fp8", "vision": "dynamic"},
     },
+    {
+        "repo": "jesdga/Qwen4-35B-A3B-Basalt", "short": "Qwen4-35B", "model": "Qwen4 35B A3B",
+        "arch": "qwen4exp", "kind": "moe", "min_engine": "0.7.0", "kv": ("fp16", "int8"),
+        "note": "Смесь экспертов: 256 экспертов на слой, 40 слоёв. Нужен движок 0.7.0 или новее. На 32 ГБ "
+                "карте все эксперты в VRAM, на 16-24 ГБ часть остаётся в RAM. Контекст до 1 048 576, "
+                "на одной карте по умолчанию черновик DFlash 2 (--drafter mtp берёт MTP, --spec 0 выключает).",
+        "entry": {"max-context": 131072, "kv": "int8", "vision": "dynamic"},
+    },
 )
 
 REPO_RE = re.compile(r"^[\w.\-]+/[\w.\-]+$")
