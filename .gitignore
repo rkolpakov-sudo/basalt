@@ -27,5 +27,6 @@ __pycache__/
 local_state.json
 local_state.json.tmp
 bin.prev/
+bin.prev-v070/
 basalt_config.totals.*.json
 webui-patch/
