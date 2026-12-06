@@ -154,6 +154,8 @@ try {
     # --- 4. merge ----------------------------------------------------------
     Write-Log ('[4/8] merging ' + $Target)
     $merge = Try-Git @('merge', '--no-edit', $Target)
+    $Merged = $true                     # from here the tree may differ from $OldCommit: any failure must roll back,
+                                        # a conflict included (Fail below throws, before the old assignment ran)
     if ($merge.Code -ne 0) {
         $unmerged = @((& git -C $Root diff --name-only --diff-filter=U) | Where-Object { $_ })
         if ($unmerged.Count -eq 1 -and $unmerged[0].Trim() -eq 'serve/web/index.html') {
@@ -169,7 +171,6 @@ try {
             Fail ('merge conflict outside serve/web/index.html: ' + ($unmerged -join ', '))
         }
     }
-    $Merged = $true
     Write-Log ('  now at ' + (Try-Git @('rev-parse', '--short', 'HEAD')).Text)
 
     # --- 5. download the release -----------------------------------------
