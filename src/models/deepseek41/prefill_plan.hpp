@@ -13,6 +13,7 @@ namespace basalt::models::deepseek41::prefillp {
 constexpr int kMaxChunk = 16384;
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
+constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
 constexpr uint64_t kMargin = 1ull << 30;           // left free after a long prompt's workspaces
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
@@ -56,7 +57,8 @@ struct Dims {
 /// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
 inline uint64_t per_token_bytes(const Dims& d) {
     const uint64_t n = (uint64_t) d.n_embd;
-    return 4 * (19 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
+    // 11*n = x (4n) + kv_dev/x2/attn/moe (5n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
+    return 4 * (11 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
                 (uint64_t) d.n_used * (n + 2) + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
            n * 36 / 32 + d.attn_token_bytes + d.engram_row_bytes;
 }
