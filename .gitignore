@@ -26,4 +26,6 @@ __pycache__/
 *.bak-*
 local_state.json
 local_state.json.tmp
+bin.prev/
+basalt_config.totals.*.json
 webui-patch/
