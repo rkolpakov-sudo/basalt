@@ -21,6 +21,7 @@ import json
 import os
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 from serve import ROOT
@@ -29,6 +30,8 @@ from serve.local import catalog, logs, state
 LOG = Path("logs") / "download.log"
 STATE_FILE = Path("logs") / "download.json"
 POLL_S = 1.0                     # how often the file on disk is measured: the page polls at 1 s
+RATE_WINDOW_S = 10.0             # the speed is averaged over this long: hf_xet writes in bursts, so one
+                                 # second is either a spike or the pause between two of them
 MARK_GIB = 2.0                   # a log line every couple of GiB, so the log is worth reading
 
 _lock = threading.Lock()
@@ -143,23 +146,31 @@ def _watch(filename: str, sha: str, stop: threading.Event) -> None:
 
     The count only ever grows: the temp file is renamed away the instant the pack is whole, so the
     reading taken just before that would otherwise fall back to zero.
+
+    The speed is measured across `RATE_WINDOW_S`, not over the last second: hf_xet writes in bursts,
+    so two readings a second apart are either a 260 MiB/s spike or a 0 in the pause between two of
+    them, and the page showed that zero as if the transfer had stopped.
     """
     seen = 0
     mark = 0.0
     from_at = time.time()
     from_bytes = _bytes_on_disk(filename, sha, from_at)
+    history: deque[tuple[float, int]] = deque([(from_at, from_bytes)])
     while True:
         stopped = stop.wait(POLL_S)
         now = time.time()
         seen = max(seen, _bytes_on_disk(filename, sha, from_at))
-        rate = max(seen - from_bytes, 0) / max(now - from_at, 0.01)
+        history.append((now, seen))
+        while len(history) > 1 and now - history[1][0] >= RATE_WINDOW_S:
+            history.popleft()                  # keep the window, plus the sample that straddles its start
+        oldest_at, oldest_bytes = history[0]
+        rate = max(seen - oldest_bytes, 0) / max(now - oldest_at, 0.01)
         with _lock:
             total = int(_run.get("bytes_total") or 0)
         _report(seen, rate, now)
         if seen - mark >= MARK_GIB * 2**30:
             mark = seen
             _line(seen, rate, now, total)
-        from_at, from_bytes = now, seen
         if stopped:
             break
 

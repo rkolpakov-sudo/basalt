@@ -198,11 +198,16 @@
   async function sync() {
     const run = data?.download || {};
     if (run.running) {
-      if (shown === "running") return;
-      clearLog();
-      shown = "running";
-      status(`загружаю ${run.file}…`, "");
-      timer = setTimeout(poll, 300);
+      const started = shown !== "running";
+      if (started) {
+        clearLog();                                    // a new run: its log starts from the first line
+        shown = "running";
+        status(`загружаю ${run.file}…`, "");
+        timer = setTimeout(poll, 300);
+      }
+      // Every poll drains too: the log grows a line every couple of GiB, and skipping it
+      // while a run was on screen left the pane empty until the download finished.
+      try { await drain(); } catch { /* the next poll reads it again */ }
       return;
     }
     stop();
