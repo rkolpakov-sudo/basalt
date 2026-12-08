@@ -28,5 +28,7 @@ local_state.json
 local_state.json.tmp
 bin.prev/
 bin.prev-v070/
+bin-prev-070-fix1535/
+bin-v071-release/
 basalt_config.totals.*.json
 webui-patch/

@@ -24,10 +24,20 @@
       "max-context": 131072,
       "kv": "fp8",
       "vision": "dynamic"
+    },
+    {
+      "model": "models/Qwen4-35B-A3B-NVFP4.basalt",
+      "alias": "Qwen4-35B",
+      "gpu": "0",
+      "max-context": 131072,
+      "kv": "int8",
+      "vision": "dynamic",
+      "resident-budget-gib": 2
     }
   ],
   "engine": {
-    "vram-reserve-mib": 700
+    "vram-reserve-mib": 700,
+    "ram-reserve-mib": 1024
   },
   "server": {
     "host": "127.0.0.1",
