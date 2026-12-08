@@ -200,6 +200,7 @@ Flow Request::restore() {
     incoming_lent = false;
     if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) {
         incoming_lent = runtime_.conversations->shares_start_only(parked);
+        runtime_.conversations->note_hit(parked.index);
         incoming.emplace(runtime_.conversations->take(parked.index));
     }
     // RAM below the guard's floor (another program's peak): shed (after the conversation this request
@@ -269,7 +270,21 @@ Flow Request::restore() {
         const auto t0 = Clock::now();
         basalt::core::SavedConversation image;
         std::string de;
-        if (basalt::core::Admission why; !runtime_.capture_admit(need, floor, &why)) {
+        // Short of RAM for the image: give the mapped experts view back and read the RAM again before the request is
+        // sent back to a re-read. Windows keeps a mapped view's read pages in the process and does not count them as
+        // available, although the OS can reclaim them, and the RAM guard gives that view back only within 1 GiB of its
+        // floor, far below what a long conversation's image needs.
+        basalt::core::Admission why;
+        bool admitted = runtime_.capture_admit(need, floor, &why);
+        if (!admitted) {
+            basalt::platform::ram_guard_reclaim_now();
+            basalt::platform::release_free_heap();
+            admitted = runtime_.capture_admit(need, floor, &why);
+            if (admitted)
+                basalt::log::info("basalt serve", "conversation cache: RAM short for a %lld-token image; the mapped "
+                                  "experts view given back, and it fits", (long long) on_disk.tokens);
+        }
+        if (!admitted) {
             basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s",
                               (long long) on_disk.tokens, basalt::core::conversation_refusal(why).c_str());
         } else if (!runtime_.disk.load(on_disk, image, de)) {
@@ -287,6 +302,7 @@ Flow Request::restore() {
             const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
             if (again.tokens > std::max(resume, slot_tokens)) {
                 incoming_lent = runtime_.conversations->shares_start_only(again);
+                runtime_.conversations->note_hit(again.index);
                 incoming.emplace(runtime_.conversations->take(again.index));
                 in_tokens = again.tokens;
                 in_live = again.live;
