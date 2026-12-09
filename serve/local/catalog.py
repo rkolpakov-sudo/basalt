@@ -282,6 +282,72 @@ def config_entries() -> dict:
     return out
 
 
+def _config_without(name: str) -> tuple[dict, bool] | None:
+    """The config as it would be with this pack's entry gone, and whether an entry was there.
+
+    None when the file cannot be read as a config: then its entries are left alone rather than guessed
+    at.  A config keeps at least one model, or the server has nothing to serve, so removing the last
+    entry is refused rather than written."""
+    try:
+        cfg = json.loads(config_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    models = cfg.get("models") or []
+    kept = [e for e in models
+            if not (isinstance(e, dict) and os.path.basename(str(e.get("model") or "")) == name)]
+    return {**cfg, "models": kept}, len(kept) != len(models)
+
+
+def remove(name: str) -> dict:
+    """Delete a pack from models/ and its entry from the config: what "remove this model" means.
+
+    The file goes first: if the config were written first and the unlink then failed, the model would
+    vanish from the list while its bytes stayed on the disk with nothing left to name them.  Every
+    check happens before either, so a refusal writes nothing."""
+    if not isinstance(name, str) or not name:
+        return {"removed": False, "error": "нужно имя файла .basalt"}
+    base = os.path.basename(name)
+    if base != name or not name.endswith(PACK_SUFFIX):
+        # a path or another suffix: this route deletes packs from models/, nothing else
+        return {"removed": False, "error": "нужно имя файла .basalt из папки models/"}
+    path = models_dir() / base
+    try:
+        if not path.is_file():
+            return {"removed": False, "error": f"{base} нет в папке models/"}
+    except OSError as e:
+        return {"removed": False, "error": f"не удалось посмотреть {base}: {e}"}
+
+    sized = path.stat().st_size
+    prepared = _config_without(base)
+    if prepared is not None:
+        cfg, had_entry = prepared
+        if had_entry and not cfg["models"]:
+            return {"removed": False, "error": "в конфиге не останется ни одной модели; "
+                                              "сначала добавьте другую"}
+    else:
+        cfg, had_entry = None, False
+
+    try:
+        path.unlink()
+    except OSError as e:
+        # the usual cause on Windows: the engine has this pack open, so the file is in use
+        return {"removed": False, "error": f"не удалось удалить {base}: {e}"}
+
+    config_written = False
+    if cfg is not None and had_entry:
+        p = config_path()
+        try:
+            p.with_name(p.name + ".bak").write_bytes(p.read_bytes())      # as any other config write
+            p.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            config_written = True
+        except OSError as e:
+            # the bytes are gone, so say so plainly instead of reporting a failure that did not happen
+            return {"removed": True, "file": base, "bytes": sized, "config_updated": False,
+                    "warning": f"{base} удалён, но запись в конфиге осталась: {e}"}
+    return {"removed": True, "file": base, "bytes": sized,
+            "config_updated": config_written, "freed": sized}
+
+
 def disk() -> dict:
     """Free space where the models live, and what a download would need."""
     try:

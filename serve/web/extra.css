@@ -31,6 +31,7 @@ body.mode-chat .chat, body.mode-settings .set, body.mode-models .maint, body.mod
 .mbtn.acc { background: var(--ember-deep); border-color: var(--ember-deep); color: #fff; }
 .mbtn.acc:hover { background: var(--ember); border-color: var(--ember); color: #fff; }
 .mbtn.hot { border-color: var(--ember); color: var(--ember-hot); }
+.mbtn.danger:hover { border-color: #c0392b; color: #e74c3c; }
 .mbtn[disabled] { opacity: .45; cursor: default; }
 
 /* Chat */

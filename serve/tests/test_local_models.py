@@ -518,6 +518,121 @@ class ModelsRoutes(unittest.TestCase):
             self.assertIn("repo", answer["error"]["message"])
             start.assert_not_called()
 
+    def test_post_removes_a_pack(self):
+        with mock.patch.object(api.catalog, "remove",
+                               return_value={"removed": True, "file": PACK}) as remove:
+            code, answer = self.post("/api/local/models/remove",
+                                     json.dumps({"file": PACK}).encode())
+        self.assertEqual((code, answer), (200, {"removed": True, "file": PACK}))
+        remove.assert_called_once_with(PACK)
+
+    def test_a_removal_that_refused_comes_back_as_409_with_its_reason(self):
+        refused = {"removed": False, "error": "не удалось удалить: файл занят"}
+        with mock.patch.object(api.catalog, "remove", return_value=refused):
+            code, answer = self.post("/api/local/models/remove", json.dumps({"file": PACK}).encode())
+        self.assertEqual((code, answer), (409, refused))
+
+    def test_a_removal_body_without_a_file_is_a_400(self):
+        for body in (b"{}", b'{"file": 1}', b'{"name": "x.basalt"}'):
+            with mock.patch.object(api.catalog, "remove") as remove:
+                code, answer = self.post("/api/local/models/remove", body)
+            self.assertEqual(code, 400, body)
+            self.assertIn("file", answer["error"]["message"])
+            remove.assert_not_called()
+
+
+class RemovingAPack(unittest.TestCase):
+    """catalog.remove(): the file, its config entry, and what it refuses before touching either."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="basalt-remove-"))
+        self.models = self.tmp / "models"
+        self.models.mkdir()
+        self.cfg = self.tmp / "basalt_config.json"
+        patcher = mock.patch.object(catalog, "models_dir", return_value=self.models)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(catalog, "config_path", return_value=self.cfg)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def place(self, *names, entries=None):
+        for n in names:
+            (self.models / n).write_bytes(b"p" * 512)
+        if entries is None:
+            entries = [{"model": f"models/{n}"} for n in names]
+        self.cfg.write_text(json.dumps({"models": entries, "engine": {}}), encoding="utf-8")
+
+    def entries(self):
+        return json.loads(self.cfg.read_text(encoding="utf-8"))["models"]
+
+    def test_it_deletes_the_file_and_its_entry(self):
+        self.place("A.basalt", "B.basalt")
+        out = catalog.remove("A.basalt")
+        self.assertTrue(out["removed"])
+        self.assertTrue(out["config_updated"])
+        self.assertFalse((self.models / "A.basalt").exists())
+        self.assertEqual([e["model"] for e in self.entries()], ["models/B.basalt"])
+
+    def test_a_pack_the_config_never_named_loses_only_its_file(self):
+        """Offered by the tab as "add to the config", so it can be deleted the same way."""
+        self.place("A.basalt", "B.basalt", entries=[{"model": "models/B.basalt"}])
+        out = catalog.remove("A.basalt")
+        self.assertTrue(out["removed"])
+        self.assertFalse(out["config_updated"])
+        self.assertEqual([e["model"] for e in self.entries()], ["models/B.basalt"])
+
+    def test_the_last_entry_is_refused_before_anything_is_unlinked(self):
+        """A config with no models leaves the server nothing to serve."""
+        self.place("A.basalt")
+        out = catalog.remove("A.basalt")
+        self.assertFalse(out["removed"])
+        self.assertIn("конфиг", out["error"])
+        self.assertTrue((self.models / "A.basalt").exists())
+        self.assertEqual(len(self.entries()), 1)
+
+    def test_a_path_or_another_suffix_is_refused(self):
+        self.place("A.basalt")
+        (self.tmp / "secret.json").write_text("{}", encoding="utf-8")
+        for bad in ("../secret.json", str(self.tmp / "secret.json"), "sub/A.basalt",
+                    "A.txt", "..\\..\\secret.json", ""):
+            out = catalog.remove(bad)
+            self.assertFalse(out["removed"], bad)
+            self.assertIn("error", out)
+        self.assertTrue((self.tmp / "secret.json").exists())
+        self.assertTrue((self.models / "A.basalt").exists())
+
+    def test_a_pack_that_is_not_there_says_so(self):
+        self.place("A.basalt")
+        out = catalog.remove("Missing.basalt")
+        self.assertFalse(out["removed"])
+        self.assertIn("Missing.basalt", out["error"])
+
+    def test_a_config_write_failure_still_reports_the_file_gone(self):
+        """The bytes are the point: a config left behind is a warning, not a failed removal."""
+        self.place("A.basalt", "B.basalt")
+        with mock.patch.object(Path, "write_text", side_effect=OSError("disk full")):
+            out = catalog.remove("A.basalt")
+        self.assertTrue(out["removed"])
+        self.assertFalse(out["config_updated"])
+        self.assertIn("warning", out)
+        self.assertFalse((self.models / "A.basalt").exists())
+
+    def test_a_config_that_cannot_be_read_keeps_its_entries(self):
+        """No guessing at a broken file: the pack goes, the config is left exactly as it was."""
+        self.place("A.basalt", "B.basalt")
+        self.cfg.write_text("{ this is not json", encoding="utf-8")
+        out = catalog.remove("A.basalt")
+        self.assertTrue(out["removed"])
+        self.assertFalse(out["config_updated"])
+        self.assertEqual(self.cfg.read_text(encoding="utf-8"), "{ this is not json")
+
+    def test_the_bytes_freed_is_the_file_size(self):
+        self.place("A.basalt", "B.basalt")
+        out = catalog.remove("A.basalt")
+        self.assertEqual(out["freed"], 512)
+        self.assertEqual(out["bytes"], 512)
+
 
 if __name__ == "__main__":
     unittest.main()

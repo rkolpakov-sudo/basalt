@@ -65,11 +65,15 @@
       const act = r.in_config
         ? `<button class="mbtn sm" data-open="${esc(r.name)}" type="button">Открыть в «Настройках»</button>`
         : `<button class="mbtn sm acc" data-add="${esc(r.name)}" type="button">Добавить в конфиг</button>`;
+      // Deleting is its own button: it frees the disk, while taking the pack out of the config only
+      // hides it from the chat -- two different wishes that used to both need a hand in the folder.
+      const del = `<button class="mbtn sm danger" data-remove="${esc(r.name)}" type="button"
+        title="Удалить файл ${esc(r.name)} с диска и его запись из конфига">Удалить</button>`;
       return `<div class="mdl-row">
         <div class="mdl-file" title="${esc(r.path)}">${esc(r.name)}</div>
         <div class="mdl-size">${gib(r.bytes)}</div>
         <div class="mdl-badge">${badge}</div>
-        <div class="mdl-act">${act}</div>
+        <div class="mdl-act">${act}${del}</div>
       </div>`;
     }).join("");
   }
@@ -318,6 +322,38 @@
     busy = false;
   }
 
+  /* --- delete a pack from the disk ----------------------------------------- */
+  async function remove(name) {
+    const row = (data?.installed || []).find(i => i.name === name);
+    if (!row || busy) return;
+    const size = gib(row.bytes);
+    const tail = row.in_config ? " Запись из конфига тоже будет удалена." : "";
+    if (!window.confirm(`Удалить ${name} (${size}) с диска?${tail}\n\nФайл не попадёт в корзину: качать заново, если понадобится.`)) return;
+    busy = true;
+    warn("");
+    status(`удаляю ${name}…`, "");
+    try {
+      const r = await fetch("/api/local/models/remove", {
+        method: "POST", headers: auth(), body: JSON.stringify({ file: name }),
+      });
+      const out = await r.json();
+      if (!r.ok || !out.removed) throw new Error(out.error?.message || out.error || `сервер не удалил (${r.status})`);
+      const freed = out.freed ? gib(out.freed) : size;
+      status(out.warning
+        ? `${name} удалён (${freed}); ${out.warning}`
+        : `${name} удалён (${freed}). Запись из конфига убрана${out.config_updated ? "" : " не была"}.`,
+        out.warning ? "" : "ok");
+      if (out.config_updated) $("#mdl-restart").hidden = false;   // the running server still lists it
+      await load("open");
+    } catch (e) {
+      // the usual cause on Windows: the engine has the pack open, so Windows will not unlink it
+      warn("Не удалось удалить: " + e.message
+        + " Если модель загружена, выгрузите её и попробуйте снова.");
+      status("удаление не удалось.", "err");
+    }
+    busy = false;
+  }
+
   async function restart() {
     if (!window.confirm("Перезапустить сервер?\n\nТекущая модель выгрузится и загрузится заново; запросы в это время не обслуживаются.")) return;
     status("перезапускаю…", "");
@@ -350,6 +386,8 @@
       if (b.dataset.get) {
         const [repo, file] = b.dataset.get.split("|");
         get(repo, file);
+      } else if (b.dataset.remove) {
+        remove(b.dataset.remove);
       } else if (b.dataset.add) {
         addToConfig(b.dataset.add);
       } else if (b.dataset.open) {

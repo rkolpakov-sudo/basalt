@@ -12,11 +12,13 @@ dispatches inside it, so adding a local route never touches upstream code again:
     GET  /api/local/models/log?since= the download log from a byte offset
     POST /api/local/update            {"target": "v0.6.0" | null}: start the run
     POST /api/local/models            {"repo": "author/model", "file": "Name.basalt"}: start a download
+    POST /api/local/models/remove     {"file": "Name.basalt"}: delete that pack and its config entry
 
 The GETs only read, apart from asking Hugging Face for a file list when the cached one is due.  The
 POSTs start work in another place -- a separate process for the update (it replaces this server's own
 .exe), a thread for a download -- and are restricted to this page and to loopback clients, like the
-config and restart POSTs.
+config and restart POSTs.  Removing a pack is not work in another place: it happens inside the call,
+because the caller has to learn whether it worked (an engine holding the file open refuses on Windows).
 """
 from __future__ import annotations
 
@@ -71,7 +73,7 @@ def _since(query: dict) -> int:
 def handle_post(handler, svc, router) -> None:
     """Dispatch POST /api/local/<name>."""
     name = handler.path.split("?")[0].rstrip("/")
-    if name not in ("/api/local/update", "/api/local/models"):
+    if name not in ("/api/local/update", "/api/local/models", "/api/local/models/remove"):
         handler._json(404, {"error": {"message": f"no local route {name}"}})
         return
     try:
@@ -81,6 +83,14 @@ def handle_post(handler, svc, router) -> None:
         return
     if not isinstance(body, dict):
         handler._json(400, {"error": {"message": "send a JSON object"}})
+        return
+    if name == "/api/local/models/remove":
+        filename = body.get("file")
+        if not isinstance(filename, str):
+            handler._json(400, {"error": {"message": 'expected {"file": "Name.basalt"}'}})
+            return
+        result = catalog.remove(filename)
+        handler._json(200 if result.get("removed") else 409, result)
         return
     if name == "/api/local/models":
         repo, filename = body.get("repo"), body.get("file")
