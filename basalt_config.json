@@ -10,15 +10,6 @@
       "vision": "dynamic"
     },
     {
-      "model": "models/Qwen3.8-FN-UD-IQ2_XS.basalt",
-      "alias": "Flash-Next",
-      "gpu": "0",
-      "max-context": 131072,
-      "kv": "int8",
-      "vision": "dynamic",
-      "resident-experts": true
-    },
-    {
       "alias": "Inkling-NVFP4",
       "model": "models/Inkling-2-Mini-NVFP4-MX8.basalt",
       "max-context": 131072,
@@ -33,6 +24,14 @@
       "kv": "int8",
       "vision": "dynamic",
       "resident-budget-gib": 2
+    },
+    {
+      "model": "models/Qwen4-35B-A3B-MXFP8.basalt",
+      "alias": "Qwen4-35B-MXFP8",
+      "gpu": "0",
+      "max-context": 131072,
+      "kv": "int8",
+      "vision": "dynamic"
     }
   ],
   "engine": {
