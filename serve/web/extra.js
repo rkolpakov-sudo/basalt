@@ -1,4 +1,4 @@
-/* Tabs: monitor / chat / settings / maintenance.  A view is any tab with data-view plus an element
+/* Tabs: monitor / settings / models / maintenance.  A view is any tab with data-view plus an element
    with id "view-<name>"; switching hides the others and toggles body.mode-<name>, which is what the
    CSS uses to hide the dashboard.  A view can register work to do when it becomes visible with
    window.basaltViews.on(name, fn) -- settings reloads the config, maintenance asks about updates. */

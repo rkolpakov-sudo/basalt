@@ -4,7 +4,9 @@
   Three regions, each between its own markers, are inserted at three anchors of the stock page:
     head   -> before </head>     styles and scripts
     nav    -> after  </header>   the view tabs
-    views  -> before </body>     the chat and settings sections
+    views  -> before </body>     the settings, models and maintenance sections
+
+  The chat is upstream's own (serve/web/chat.js, the drawer): there is no local chat view.
 
   Do not edit index.html by hand: edit this file and run
     python serve/web/local/build_index.py --from <upstream tag>
@@ -15,7 +17,6 @@
 <!-- local-ui:head -->
 <link rel="stylesheet" href="web/extra.css">
 <script defer src="web/extra.js"></script>
-<script defer src="web/chat.js"></script>
 <script defer src="web/settings.js"></script>
 <script defer src="web/models.js"></script>
 <script defer src="web/maintenance.js"></script>
@@ -24,7 +25,6 @@
 <!-- local-ui:nav -->
 <nav class="mnav" aria-label="Views">
   <button class="mtab on" data-view="monitor" type="button">Монитор</button>
-  <button class="mtab" data-view="chat" type="button">Чат</button>
   <button class="mtab" data-view="settings" type="button">Настройки</button>
   <button class="mtab" data-view="models" type="button">Модели</button>
   <button class="mtab" data-view="maint" type="button">Обслуживание</button>
@@ -32,39 +32,6 @@
 <!-- /local-ui:nav -->
 
 <!-- local-ui:views -->
-<section class="chat card" id="view-chat" hidden>
-  <div class="hd"><b>Чат</b>
-    <select id="chat-pick" class="chat-pick" title="Какой моделью отвечать (переключение — до минуты)"></select>
-    <span id="chat-model"></span><span class="grow"></span><button class="mbtn" id="chat-new" type="button">Новый чат</button></div>
-  <div class="chat-hist" id="chat-hist"></div>
-  <div class="chat-ctl">
-    <label>temp<span id="v-temp"></span><input type="range" id="c-temp" min="0" max="2" step="0.05"></label>
-    <label>top_p<span id="v-topp"></span><input type="range" id="c-topp" min="0.05" max="1" step="0.05"></label>
-    <label>top_k<span id="v-topk"></span><input type="range" id="c-topk" min="1" max="128" step="1"></label>
-    <label>max_tokens<input type="number" id="c-maxt" min="1" max="131072" placeholder="auto"></label>
-    <label>reasoning
-      <select id="c-effort">
-        <option value="">шаблон</option>
-        <option value="none">none</option>
-        <option value="low">low</option>
-        <option value="medium">medium</option>
-        <option value="high">high</option>
-        <option value="xhigh">xhigh</option>
-        <option value="max">max</option>
-      </select>
-    </label>
-  </div>
-  <div class="chat-input">
-    <button class="mbtn" id="chat-attach" type="button" title="Прикрепить изображения или видео">＋файл</button>
-    <input type="file" id="chat-file" accept="image/png,image/jpeg,image/webp,image/gif,video/*" hidden multiple>
-    <span class="chat-thumbs" id="chat-thumbs"></span>
-    <textarea id="chat-text" rows="2" placeholder="Спросите что-нибудь…  (Enter — отправить, Shift+Enter — новая строка)"></textarea>
-    <button class="mbtn acc" id="chat-send" type="button">Отправить</button>
-    <button class="mbtn" id="chat-stop" type="button" hidden>Стоп</button>
-  </div>
-  <div class="chat-status" id="chat-status"></div>
-</section>
-
 <section class="set card" id="view-settings" hidden>
   <div class="hd"><b>Настройки модели</b><span id="set-path"></span><span class="grow"></span><span id="set-eff"></span></div>
   <div class="set-body">

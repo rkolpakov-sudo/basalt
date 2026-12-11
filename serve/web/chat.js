@@ -1,304 +1,553 @@
-/* Chat view: talks to the same server's /v1/chat/completions (same origin, streaming). */
-(() => {
-  const $ = s => document.querySelector(s);
-  const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-  const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ESC[c]);
-  const apiKey = () => sessionStorage.getItem("basalt.key") || "";
-  const auth = () => apiKey() ? { Authorization: `Bearer ${apiKey()}` } : {};
+"use strict";
+/* The chat drawer: a test bench for the loaded model, one conversation streamed from POST v1/chat/completions.
+   It opens from the right under the top bar, over the page. Messages, the two settings and the open state live in
+   sessionStorage so a reload keeps them. Model text is rendered by marked with raw HTML
+   escaped (see CHAT_MD). */
 
-  let MODEL = "";
-  let MODELS = [];            // every model the server knows, for the picker
-  let hist = [];
-  let attached = [];          // { url, kind: "image"|"video", name } waiting to be sent with the next message
-  let busy = null;            // the AbortController of the run in flight
-  let VIDEO_OK = false;       // the server reads video (FFmpeg beside the engine)
+const CHAT_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+const chatEsc = s => String(s ?? "").replace(/[&<>"']/g, c => CHAT_ESC[c]);
 
-  const MAX_ATTACH_BYTES = 64 * 1024 * 1024;   // a data URL this large is already heavy for the browser
-  const MAX_VIDEO_FRAMES = 16;                 // video-max-tokens bounds the rest; 8 frames is the useful default
-  const ATTACH_KINDS = { image: ["image_url", "input_image", "image"], video: ["video_url", "input_video", "video"] };
-  const MAX_FILES = 4;                         // images and videos together, as the request budget allows
-
-  const CTL = {
-    temp: { el: "#c-temp", out: "#v-temp", dflt: 1.0 },
-    topp: { el: "#c-topp", out: "#v-topp", dflt: 0.95 },
-    topk: { el: "#c-topk", out: "#v-topk", dflt: 20 },
-    maxt: { el: "#c-maxt" },
-    effort: { el: "#c-effort" },
+/* ---- the renderer: text in, escaped markup out ---- */
+const CHAT_COPY = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 5.5V4.5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h1"/><rect x="5.5" y="5.5" width="8" height="8" rx="2"/></svg>`;
+// Markdown goes through marked (serve/web/marked.js, MIT, vendored as published). Raw HTML in the model's text is shown
+// as text, links open only http(s), images show their alt text, headings of any level draw as one bold line.
+const CHAT_MD = (() => {
+  const { Marked } = typeof marked !== "undefined" ? marked : require("./marked.js");
+  const md = new Marked({ gfm: true, breaks: true, async: false });
+  md.use({ renderer: {
+    html: tok => chatEsc(tok.text),
+    image: tok => chatEsc(tok.text || ""),
+    heading(tok) { return `<p class="hd"><strong>${this.parser.parseInline(tok.tokens)}</strong></p>`; },
+    link(tok) {
+      const text = this.parser.parseInline(tok.tokens);
+      return /^https?:\/\//i.test(tok.href) ? `<a href="${chatEsc(tok.href)}" target="_blank" rel="noopener noreferrer">${text}</a>` : text;
+    },
+    code(tok) {
+      const lang = (tok.lang || "").split(/\s/)[0];
+      return `<div class="cc"><div class="cch"><span>${chatEsc(lang)}</span><button type="button" data-copy aria-label="${chatEsc(md.copyLabel)}" title="${chatEsc(md.copyLabel)}">${CHAT_COPY}</button></div><pre><code>${chatEsc(tok.text)}</code></pre></div>`;
+    },
+    table(tok) { return `<div class="tw">${this.constructor.prototype.table.call(this, tok)}</div>`; },
+  } });
+  return md;
+})();
+function chatRender(src, copyLabel = "Copy code") {
+  CHAT_MD.copyLabel = copyLabel;
+  return CHAT_MD.parse(String(src ?? "").replace(/\r\n?/g, "\n"));
+}
+// a reply's thinking and its answer: the stream's reasoning_content, else a leading <think> block in the text
+function chatSplit(m) {
+  let think = m.reasoning || "", body = m.content || "", closed = true;
+  const open = /^\s*<think>/.exec(body);
+  if (open && !think) {
+    const end = body.indexOf("</think>");
+    closed = end >= 0;
+    think = body.slice(open[0].length, closed ? end : body.length).trim();
+    body = closed ? body.slice(end + 8).replace(/^\s+/, "") : "";
+  } else if (think) closed = !!body;
+  return { think, body, closed };
+}
+// the SSE reader: feed text, get each data payload; "[DONE]" is reported as null
+function chatFrames(onData) {
+  let buf = "";
+  return chunk => {
+    buf += chunk;
+    let i;
+    while ((i = buf.search(/\r?\n\r?\n/)) >= 0) {
+      const frame = buf.slice(0, i); buf = buf.slice(i).replace(/^\r?\n\r?\n/, "");
+      const data = frame.split(/\r?\n/).filter(l => l.startsWith("data:")).map(l => l.slice(5).replace(/^ /, "")).join("\n");
+      if (data) onData(data === "[DONE]" ? null : JSON.parse(data));
+    }
   };
-  const saved = () => { try { return JSON.parse(localStorage.getItem("basalt.chat") || "{}"); } catch { return {}; } };
-
-  /* --- rendering ------------------------------------------------------- */
-  const md = t => esc(t)
-    .replace(/```(\w*)\n?([\s\S]*?)(```|$)/g, (_, l, c) => `<pre><code>${c.replace(/\n$/, "")}</code></pre>`)
-    .replace(/`([^`\n]+)`/g, "<code>$1</code>")
-    .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
-
-  const thinkHtml = r => r ? `<details class="think"><summary>Размышления</summary>${esc(r)}</details>` : "";
-  const isImage = p => ATTACH_KINDS.image.includes(p.type);
-  const isVideo = p => ATTACH_KINDS.video.includes(p.type);
-  const srcOf = p => p.image_url?.url ?? p.video_url?.url ?? p.video_url ?? p.image_url ?? "";
-
-  const imgsHtml = parts => parts.filter(p => isImage(p) || isVideo(p))
-    .map(p => isVideo(p)
-      ? `<video class="img" src="${esc(srcOf(p))}" controls preload="metadata"></video>`
-      : `<img class="img" src="${esc(srcOf(p))}" alt="">`).join("");
-
-  function bubble(m) {
-    const text = (m.content || []).filter(p => p.type === "text").map(p => p.text).join("");
-    const mono = m.mono ? `<span class="mono">${esc(m.mono)}</span>` : "";
-    if (m.role === "user")
-      return `<div class="msg u">${imgsHtml(m.content || [])}${text ? md(text) : ""}</div>`;
-    return `<div class="msg a">${thinkHtml(m.reasoning)}${mono}${md(text)}</div>`;
+}
+/* ---- Salty: a short system prompt and three read-only tools the model calls. live_state is built here from the console's
+   state object (the snapshot below plus the model's config entry from /api/salty/config); search_docs and read_doc ask
+   /api/docs/search and /api/docs/read. With Salty off a request carries no system message and no tools. ---- */
+const chatOk = v => typeof v === "number" && Number.isFinite(v);
+const chatPos = v => chatOk(v) && v > 0;
+const chatTxt = v => typeof v === "string" && v.trim() !== "" && v !== "undefined" && v !== "null" ? v.trim() : "";
+// the figures of the console's state object (and the saved Bench result) that the snapshot may name; a field that is not there is left out
+function chatSnapshotInput(M, benchRaw, time) {
+  const v = { time: chatTxt(time) };
+  if (!M || typeof M !== "object") return v;
+  const eng = M.engine || {}, live = M.live || {}, best = M.best || {}, hw = M.hardware || {}, st = M.hardware_static || {};
+  const reqs = Array.isArray(M.requests) ? M.requests : [], r = reqs[0];
+  v.version = chatTxt(String(eng.version ?? "")); v.commit = eng.commit === "unknown" ? "" : chatTxt(String(eng.commit ?? ""));
+  v.model = chatTxt(eng.model); v.quant = chatTxt(eng.quant);
+  const names = (st.gpus || []).map(g => chatTxt(g && g.name).replace(/^NVIDIA\s+/i, "").replace(/^GeForce\s+/i, ""));
+  v.gpus = (hw.gpus || []).map((g, i) => ({ name: names[i] || "", usedMib: chatOk(g.mem_used) ? g.mem_used / 1048576 : null, totalMib: chatOk(g.mem_total) ? g.mem_total / 1048576 : null }));
+  if (!v.gpus.length) v.gpus = names.filter(Boolean).map(name => ({ name }));
+  v.cards = typeof eng.cards === "string" && eng.cards ? eng.cards.split(";").length : null;
+  v.ctx = chatPos(eng.max_context) ? eng.max_context : null;
+  const sl = live.slots || {};
+  v.slotsTotal = chatPos(sl.total) ? sl.total : null;
+  v.slotsBusy = Array.isArray(M.slots) ? M.slots.filter(x => x && x.is_processing).length : chatOk(sl.active) ? sl.active : null;
+  const real = x => x && x.prompt_ms > 0 && (x.prompt_tokens || 0) - (x.reused || 0) >= 512;
+  const rate = x => ((x.prompt_tokens || 0) - (x.reused || 0)) / (x.prompt_ms / 1000);
+  v.decode = chatPos(live.tok_s) ? live.tok_s : r && chatPos(r.decode_tok_s) ? r.decode_tok_s : null;
+  v.decodeBest = best.decode && chatPos(best.decode.tok_s) ? best.decode.tok_s : null;
+  const rp = reqs.find(real);
+  v.prefill = chatPos(live.prefill_tok_s_mean) && live.state === "reading" ? live.prefill_tok_s_mean : rp ? rate(rp) : null;
+  const top = reqs.filter(real).sort((a, b) => rate(b) - rate(a))[0];
+  v.prefillBest = best.prefill && chatPos(best.prefill.tok_s) ? best.prefill.tok_s : top ? rate(top) : null;
+  if (r && chatPos(r.prompt_tokens)) v.lastPrompt = { tokens: r.prompt_tokens, cachedPct: chatOk(r.reused) ? Math.round(r.reused / r.prompt_tokens * 100) : null };
+  // expert tiers of the last request, as the console's legend reckons them
+  const resident = !eng.spill && chatPos(eng.expert_slots) && chatPos(eng.expert_total) && eng.expert_slots >= eng.expert_total;
+  const peer = r && chatOk(r.pcie_share) ? r.pcie_share : null, hit = resident ? 1 : r && chatOk(r.hit_rate) ? r.hit_rate : null;
+  if (hit != null && !(M.experts_map && M.experts_map.kind === "weights")) {
+    const ssd = eng.spill && r && chatOk(r.ssd_share) ? r.ssd_share : 0;
+    v.tiers = { vram: hit * (1 - (peer || 0)) * 100, peer: peer == null ? null : peer * 100, cpu: Math.max(0, (1 - hit) * (1 - (peer || 0)) - ssd) * 100, ssd: eng.spill ? ssd * 100 : null };
   }
-
-  function render() {
-    const el = $("#chat-hist");
-    el.innerHTML = hist.map(m => `<div class="row">${bubble(m)}</div>`).join("");
-    el.querySelectorAll(".think.open").forEach(d => d.open = true);
-    el.scrollTop = el.scrollHeight;
-  }
-
-  function status(msg, err = false) {
-    const s = $("#chat-status");
-    s.textContent = msg || "";
-    s.classList.toggle("err", err);
-  }
-
-  /* --- model picker ----------------------------------------------------- */
-  /* One server serves several models, one loaded at a time.  The picker names them; choosing
-     another one asks the router to swap (/v1/load), so a request always reaches the chosen model. */
-  function applyModel(m) {
-    MODEL = m?.id || "";
-    VIDEO_OK = (m?.architecture?.input_modalities || []).includes("video");
-    $("#chat-model").textContent = MODEL + (VIDEO_OK ? " · видео вкл" : "");
-    $("#chat-attach").title = VIDEO_OK
-      ? "Прикрепить изображения или видео (до 4 файлов)"
-      : "Прикрепить изображения (видео выключено)";
-    if (MODEL) localStorage.setItem("basalt.chat.model", MODEL);
-  }
-
-  function fillPicker() {
-    const sel = $("#chat-pick");
-    if (!sel) return;
-    sel.innerHTML = MODELS.map(m => {
-      const st = m.status?.value || "";
-      const mark = m.id === MODEL ? " ●" : "";
-      return `<option value="${esc(m.id)}"${m.id === MODEL ? " selected" : ""}>${esc(m.id)}${st ? ` (${esc(st)})` : ""}${mark}</option>`;
-    }).join("");
-    sel.hidden = MODELS.length < 2;                            // one model: no choice to offer
-  }
-
-  /* Make sure the chosen model is the loaded one before a request goes out: the router swaps it in
-     (the reply waits through the swap; keep-alive comments every 10 s). */
-  async function ensureLoaded() {
-    if (!MODEL) return true;
-    const r = MODELS.find(m => m.id === MODEL);
-    if (!r || r.status?.value === "loaded") return true;
-    status(`Переключение на «${MODEL}» (выгрузка текущей, загрузка выбранной — до минуты)…`);
+  if (benchRaw) {
     try {
-      const res = await fetch("/v1/load", { method: "POST", headers: { "Content-Type": "application/json", ...auth() },
-        body: JSON.stringify({ model: MODEL }) });
-      if (!res.ok) { const j = await res.json().catch(() => ({})); status(`Не удалось переключить: ${j.error?.message || res.status}`, true); return false; }
-      status("");
-      return true;
-    } catch (e) { status(`Не удалось переключить: ${e.message}`, true); return false; }
+      const b = typeof benchRaw === "string" ? JSON.parse(benchRaw) : benchRaw;
+      if (b && typeof b === "object" && b.rows && typeof b.rows === "object") v.bench = b;
+    } catch (_) { /* a damaged copy is left out */ }
   }
-
-  async function pickModel(id) {
-    const m = MODELS.find(x => x.id === id);
-    if (!m) return;
-    applyModel(m);
-    if (m.status?.value !== "loaded") await ensureLoaded();
-    fillPicker();
-  }
-
-  /* --- persistence ------------------------------------------------------ */
-  const store = () => localStorage.setItem("basalt.chat", JSON.stringify({ hist, ...ctlValues() }));
-
-  function ctlValues() {
-    const v = {};
-    v.temp = parseFloat($(CTL.temp.el).value);
-    v.topp = parseFloat($(CTL.topp.el).value);
-    v.topk = parseInt($(CTL.topk.el).value, 10);
-    const mt = $(CTL.maxt.el).value.trim();
-    if (mt) v.max_tokens = parseInt(mt, 10);
-    const ef = $(CTL.effort.el).value;
-    if (ef) v.reasoning_effort = ef;
-    return v;
-  }
-
-  function fillCtl(v) {
-    $(CTL.temp.el).value = v.temp ?? CTL.temp.dflt;
-    $(CTL.topp.el).value = v.topp ?? CTL.topp.dflt;
-    $(CTL.topk.el).value = v.topk ?? CTL.topk.dflt;
-    $(CTL.maxt.el).value = v.max_tokens ?? "";
-    $(CTL.effort.el).value = v.reasoning_effort ?? "";
-    syncOuts();
-  }
-  const syncOuts = () => {
-    $("#v-temp").textContent = $(CTL.temp.el).value;
-    $("#v-topp").textContent = $(CTL.topp.el).value;
-    $("#v-topk").textContent = $(CTL.topk.el).value;
+  return v;
+}
+function chatSnapshot(v) {
+  v = v || {};
+  const n = (x, d = 0) => x.toFixed(d), gib = mib => `${(mib / 1024).toFixed(1)}`;
+  const L = [`Live server state${chatTxt(v.time) ? ` (as of ${chatTxt(v.time)})` : ""}`];
+  const ver = [chatTxt(v.version) && (/^v/.test(v.version) ? v.version : `v${v.version}`), chatTxt(v.commit) && `commit ${v.commit}`].filter(Boolean).join(", ");
+  if (ver) L.push(`Basalt: ${ver}`);
+  const mdl = chatTxt(v.model) && `${v.model}${chatTxt(v.quant) ? ` (${v.quant})` : ""}`;
+  if (mdl) L.push(`Loaded model: ${mdl}`);
+  const gp = (Array.isArray(v.gpus) ? v.gpus : []).map(g => {
+    const nm = chatTxt(g && g.name) || "GPU";
+    return chatPos(g && g.totalMib) && chatOk(g.usedMib) ? `${nm} (${gib(g.usedMib)} of ${gib(g.totalMib)} GiB VRAM used)` : chatTxt(g && g.name) ? nm : "";
+  }).filter(Boolean);
+  if (gp.length) L.push(`GPUs (${gp.length}): ${gp.join("; ")}`);
+  const peer = v.tiers && chatPos(v.tiers.peer);
+  if (gp.length > 1) L.push(peer ? "More than one card: a peer card served expert lookups in the last request" : chatPos(v.cards) ? `More than one card visible, ${v.cards} in use by the engine` : "");
+  const ctx = [chatPos(v.ctx) && `context ${v.ctx} tokens`, chatPos(v.slotsTotal) && `${v.slotsTotal} slot${v.slotsTotal === 1 ? "" : "s"}${chatOk(v.slotsBusy) ? ` (${v.slotsBusy} busy)` : ""}`].filter(Boolean);
+  if (ctx.length) L.push(`Context and slots: ${ctx.join(", ")}`);
+  const rates = (lab, now, best, d) => {
+    const p = [chatPos(now) && `recent ${n(now, d)} tok/s`, chatPos(best) && `best ${n(best, d)} tok/s`].filter(Boolean);
+    if (p.length) L.push(`${lab}: ${p.join(", ")}`);
   };
+  rates("Decode", v.decode, v.decodeBest, 1);
+  rates("Prefill", v.prefill, v.prefillBest, 0);
+  const lp = v.lastPrompt;
+  if (lp && chatPos(lp.tokens)) L.push(`Last prompt: ${lp.tokens} tokens${chatOk(lp.cachedPct) ? `, ${lp.cachedPct}% cached` : ""}`);
+  const t = v.tiers;
+  if (t) {
+    const p = [chatOk(t.vram) && `VRAM ${n(t.vram)}%`, chatOk(t.peer) && `peer card ${n(t.peer)}%`, chatOk(t.cpu) && `CPU/RAM ${n(t.cpu)}%`, chatPos(t.ssd) && `SSD ${n(t.ssd)}%`].filter(Boolean);
+    if (p.length) L.push(`Expert lookups of the last request: ${p.join(", ")}`);
+  }
+  const b = v.bench && v.bench.rows;
+  if (b && typeof b === "object") {
+    const nm = { conv: "conv", struct: "struct", prose: "prose", prefill: "prefill" };
+    const p = Object.keys(nm).filter(k => b[k] && chatPos(b[k].tps)).map(k => `${nm[k]} ${n(b[k].tps, k === "prefill" ? 0 : 1)} tok/s`);
+    if (p.length) L.push(`Last Bench (thinking off${chatTxt(v.bench.model) ? `, ${v.bench.model}` : ""}): ${p.join(", ")}`);
+  }
+  return L.filter(Boolean).join("\n");
+}
+const SALTY_PROMPT = [
+  "You are Salty, the assistant built into Basalt's web console. Basalt is an LLM inference server.",
+  "Use your tools. Call live_state before answering anything about this server, its model or its speed. Call search_docs and read_doc before explaining a feature or suggesting configuration, and do not answer those from memory.",
+  "Suggest config changes as a JSON snippet of the model entry, using only keys you saw in the docs or in the live config.",
+  "If the tools do not show it, say you do not know.",
+  "You get at most 6 rounds of tool calls per question. Plan them: call several tools in one round when you can. When the budget runs out you will be told, and then you answer from what you have.",
+  "Keep answers short."].join("\n\n");
+const SALTY_TOOLS = [
+  { type: "function", function: { name: "live_state", description: "The live state of this server: version, loaded model and quant, GPUs and VRAM, context, slots, recent and best decode and prefill speed, the last prompt and its cache hit, expert tier shares, the model's config entry and the last Benchmark.", parameters: { type: "object", properties: {} } } },
+  { type: "function", function: { name: "search_docs", description: "Search Basalt's documentation. Returns the top sections as path#heading with a short snippet.", parameters: { type: "object", properties: { query: { type: "string", description: "Words to search for" } }, required: ["query"] } } },
+  { type: "function", function: { name: "read_doc", description: "Read one documentation page, or only the section under a heading.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path relative to docs/, for example configuration/gpus.md" }, section: { type: "string", description: "Heading text of one section" } }, required: ["path"] } } }];
+const SALTY_MAX_ROUNDS = 6;
+// sent as the last message of the request after the final tool round, which offers no tools: the model answers from what it has
+const SALTY_LAST_ROUND = "Tool budget used up. Answer the question now from the tool results above, without calling any tools. If something is still unknown, say so.";
+// what the request offers: nothing with Salty off
+const chatTools = on => on ? SALTY_TOOLS : undefined;
+// the conversation as sent. Off: user and assistant text only, so no tool call or result is ever orphaned. On: the one system
+// message, then every turn in OpenAI format; a call without all its results (a stopped round) is sent as plain text.
+function chatMessages(msgs, on) {
+  const out = on ? [{ role: "system", content: SALTY_PROMPT }] : [];
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    if (m.role === "user") out.push({ role: "user", content: m.content });
+    else if (m.role === "assistant") {
+      const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
+      const got = new Set(); for (let j = i + 1; j < msgs.length && msgs[j].role === "tool"; j++) got.add(msgs[j].tool_call_id);
+      if (on && calls.length && calls.every(c => got.has(c.id)))
+        out.push({ role: "assistant", content: m.content || "", tool_calls: calls.map(c => ({ id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments } })) });
+      else if (calls.length && !m.content) continue;
+      else out.push({ role: "assistant", content: m.content || "" });
+    } else if (m.role === "tool" && on) {
+      const prev = out[out.length - 1], mine = msgs.slice(0, i).reverse().find(x => x.role === "assistant");
+      if (mine && mine.tool_calls && mine.tool_calls.some(c => c.id === m.tool_call_id) && prev && (prev.tool_calls || prev.role === "tool"))
+        out.push({ role: "tool", tool_call_id: m.tool_call_id, content: m.content });
+    }
+  }
+  return out;
+}
+// streamed tool_calls arrive in pieces, keyed by index: the id and name once, the arguments in fragments
+function chatToolDeltas(acc, parts) {
+  for (const p of parts || []) {
+    const i = Number.isInteger(p.index) ? p.index : 0, e = acc[i] || (acc[i] = { id: "", type: "function", function: { name: "", arguments: "" } }), fn = p.function || {};
+    if (p.id) e.id = p.id;
+    if (fn.name && !e.function.name) e.function.name = fn.name;
+    if (fn.arguments) e.function.arguments += fn.arguments;
+  }
+  return acc;
+}
+const chatCalls = acc => acc.filter(Boolean).map((c, i) => ({ ...c, id: c.id || `call_${i}` }));
+// the tool loop: one streamed response per round; while it ends in tool_calls, run them and ask again, at most `max` rounds
+async function chatRun({ msgs, on, stream, exec, max = SALTY_MAX_ROUNDS, capText, failText, change }) {
+  for (let round = 0; ; round++) {
+    const m = { role: "assistant", content: "", reasoning: "", stats: null };
+    msgs.push(m);
+    let res;
+    const last = on && round >= max, sent = chatMessages(msgs.slice(0, -1), on);
+    if (last) sent.push({ role: "system", content: SALTY_LAST_ROUND });
+    try { res = await stream(m, sent, last); }
+    catch (e) {
+      if (e && e.name === "AbortError") m.stopped = true; else m.error = failText ? failText(e) : String(e && e.message || e);
+      return "stopped";
+    }
+    const calls = on && res && res.finish === "tool_calls" ? res.calls || [] : [];
+    if (!calls.length) return "done";
+    if (last) { m.error = capText; return "capped"; }        // offered no tools and still called one
+    m.tool_calls = calls;
+    for (let i = 0; i < calls.length; i++) {
+      let content;
+      try { content = await exec(calls[i]); }
+      catch (e) {
+        if (!e || e.name !== "AbortError") content = `Error: ${e && e.message || e}`;
+        else { for (const c of calls.slice(i)) msgs.push({ role: "tool", tool_call_id: c.id, content: "Stopped." }); m.stopped = true; return "stopped"; }
+      }
+      msgs.push({ role: "tool", tool_call_id: calls[i].id, content: String(content ?? "") });
+      if (change) change();
+    }
+  }
+}
+// the tool results, as text for the model
+function chatLiveState(snapshot, cfg) {
+  const c = cfg && cfg.entry ? `Config entry of the loaded model:\n${JSON.stringify(cfg.entry, null, 2)}` : `Config entry: not available (${chatTxt(cfg && cfg.error) || "unknown"})`;
+  return `${snapshot}\n\n${c}`;
+}
+const chatSearchText = r => (r && r.results && r.results.length) ? r.results.map(x => `${x.path}#${x.heading}\n${x.snippet}`).join("\n\n") : "No matching documentation sections.";
+const chatToolArgs = c => { try { const a = JSON.parse(c.function.arguments || "{}"); return a && typeof a === "object" ? a : {}; } catch (_) { return null; } };
+const chatClip = (s, n) => { s = String(s ?? ""); return s.length > n ? `${s.slice(0, n)}...` : s; };
+const chatTokens = text => Math.ceil(String(text || "").length / 4);
+if (typeof module !== "undefined") module.exports = { chatEsc, chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens, chatTools, chatToolDeltas, chatCalls, chatRun,
+  chatLiveState, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND };
 
-  /* --- sending ---------------------------------------------------------- */
-  function push(role, content, extra = {}) {
-    const m = { role, content, ...extra };
-    hist.push(m);
-    return m;
+const BTChat = typeof document === "undefined" ? null : (function () {
+  const t = (k, p) => BTI18N.t(k, p);
+  const KEY = "basalt.chat";
+  const get = k => { try { return sessionStorage.getItem(k); } catch (_) { return null; } };
+  const put = (k, v) => { try { sessionStorage.setItem(k, v); } catch (_) { /* private mode */ } };
+  let S = { msgs: [], think: true, ctx: false, open: false, draft: "" };
+  try { Object.assign(S, JSON.parse(get(KEY) || "{}")); } catch (_) { /* a damaged copy starts fresh */ }
+  if (!Array.isArray(S.msgs)) S.msgs = [];
+  S.ctx = S.ctx === true;
+  S.open = false;                                 // a load or refresh never opens the drawer
+  const save = () => put(KEY, JSON.stringify(S));
+  let root, log, ta, ctl = null, streaming = false, streamingSalty = false;
+
+  const num = (v, d) => BTI18N.num(v, d);
+  function statLine(s) {
+    if (!s) return "";
+    const p = [];
+    if (s.tokens != null) p.push(t("chat.statTokens", { n: num(s.tokens, 0) }));
+    if (s.rate != null) p.push(t("chat.statRate", { n: num(s.rate, 1) }));
+    if (s.ttft != null) p.push(t("chat.statTtft", { n: num(Math.round(s.ttft), 0) }));
+    return p.join(" · ");
+  }
+  const TOOL_VIEW = 2000;
+  // tool calls drawn like an agent harness: an icon per tool, the verb, its argument, a short outcome; a thread line joins a run
+  const TICON = {
+    work: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2l6 3-6 3-6-3z"/><path d="M2 8l6 3 6-3"/><path d="M2 11l6 3 6-3"/></svg>',
+    think: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-6 .1 4 4 0 0 0-2.5 5.8 4 4 0 0 0 .5 6.6A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 6 .1 4 4 0 0 1 2.5 5.8 4 4 0 0 1-.5 6.6A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg>',
+    live_state: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h2.5l1.5-4 3 8 1.5-4H14"/></svg>',
+    search_docs: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25"/><path d="M10.2 10.2L13.5 13.5"/></svg>',
+    read_doc: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2h5.5L12 4.5V14H4z"/><path d="M9.5 2v2.5H12M6 8h4M6 10.5h4"/></svg>',
+    other: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 4L2 8l3.5 4M10.5 4L14 8l-3.5 4"/></svg>'
+  };
+  function toolParts(c) {
+    const a = chatToolArgs(c) || {}, n = c.function.name;
+    if (n === "live_state") return { verb: t("chat.tvState"), arg: "" };
+    if (n === "search_docs") return { verb: t("chat.tvSearch"), arg: String(a.query ?? "") };
+    if (n === "read_doc") return { verb: t("chat.tvRead"), arg: `docs/${a.path ?? ""}` + (a.section ? ` · ${a.section}` : "") };
+    return { verb: n, arg: "" };
+  }
+  function toolOutcome(c, res) {
+    if (!res) return { cls: "run", text: t("chat.tsRunning") };
+    const x = String(res.content || "");
+    if (/^(Error|Stopped)/.test(x)) return { cls: "bad", text: t(/^Stopped/.test(x) ? "chat.stopped" : "chat.tsError") };
+    return null;
+  }
+  function toolHtml(c, i, res, ri) {
+    const open = res && res.open, p = toolParts(c), o = toolOutcome(c, res);
+    return `<div class="tc${open ? " open" : ""}"><button type="button" class="tch" data-tl="${ri}" aria-expanded="${!!open}"${res ? "" : " disabled"}>`
+      + `<span class="ti">${TICON[c.function.name] || TICON.other}</span><span class="tv">${chatEsc(p.verb)}</span>`
+      + (p.arg ? `<span class="ta">${chatEsc(p.arg)}</span>` : "") + (o ? (o.cls === "run" ? HEXRUN() : `<span class="to ${o.cls}">${chatEsc(o.text)}</span>`) : "") + `</button>`
+      + (open ? `<pre class="tr">${chatEsc(chatClip(res.content, TOOL_VIEW))}</pre>` : "") + `</div>`;
+  }
+  // a turn is the run of assistant and tool messages between two user messages, drawn as one assistant bubble
+  // three small hexagons in a wave: the one progress mark for a live step (the word stays for screen readers)
+  const HEXRUN = () => `<span class="hx" role="img" aria-label="${chatEsc(t("chat.tsRunning"))}">`
+    + `<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M5 .8l3.6 2.1v4.2L5 9.2 1.4 7.1V2.9z"/></svg>`.repeat(3) + `</span>`;
+  function msgHtml(g) {
+    const first = S.msgs[g[0]];
+    if (first.role === "user") return `<div class="cm u"><div class="bb">${chatRender(first.content, t("chat.copyCode"))}</div></div>`;
+    const lastIdx = g[g.length - 1], live = streaming && lastIdx === S.msgs.length - 1;
+    const asst = g.filter(i => S.msgs[i].role === "assistant");
+    const tooled = asst.some(i => (S.msgs[i].tool_calls || []).length);
+    // the answer is the body of the last round that called no tools; with tools, everything before it folds into one Working block
+    const ans = asst.length && !(S.msgs[asst[asst.length - 1]].tool_calls || []).length ? asst[asst.length - 1] : -1;
+    let h = "", st = "", tail = null, work = "";
+    // a live Salty turn shows only "Working" until its answer text starts, so it never flashes Thinking first
+    if (live && streamingSalty && (ans < 0 || !chatSplit(S.msgs[ans]).body)) {
+      // the row names what is happening now: a tool still waiting for its result, else Thinking
+      const m = S.msgs[asst[asst.length - 1]];
+      const pending = (m && m.tool_calls || []).find(c => !S.msgs.some(x => x.role === "tool" && x.tool_call_id === c.id));
+      const name = pending ? pending.function.name : "think";
+      const verb = t({ think: "chat.tpThink", live_state: "chat.tpState", search_docs: "chat.tpSearch", read_doc: "chat.tpRead" }[name] || "chat.tpThink");
+      const err = m && m.error ? `<p class="er">${chatEsc(m.error)}</p>` : "";
+      return `<div class="cm a"><div class="bb"><div class="tch wkl"><span class="ti">${TICON[name] || TICON.think}</span>`
+        + `<span class="tv">${chatEsc(verb)}</span>${HEXRUN()}</div>${err}</div></div>`;
+    }
+    const thinkRow = (i, m, sp, run) => `<div class="tc${m.open ? " open" : ""}"><button type="button" class="tch" data-th="${i}" aria-expanded="${!!m.open}">`
+      + `<span class="ti">${TICON.think}</span><span class="tv">${chatEsc(t("chat.thinking"))}</span>`
+      + (run ? HEXRUN() : "") + `</button>`
+      + (m.open ? `<div class="tb">${chatRender(sp.think, t("chat.copyCode"))}</div>` : "") + `</div>`;
+    for (const i of asst) {
+      const m = S.msgs[i], sp = chatSplit(m), isAns = i === ans;
+      tail = m;
+      const thinkingNow = live && i === lastIdx && !sp.body && !(m.tool_calls || []).length;
+      if (!tooled) {                                           // plain chat: the Thinking row, then the answer
+        if (sp.think) h += `<div class="tth">${thinkRow(i, m, sp, thinkingNow)}</div>`;
+        if (sp.body) h += chatRender(sp.body, t("chat.copyCode"));
+      } else {
+        if (sp.think) work += thinkRow(i, m, sp, thinkingNow);
+        if (sp.body) { if (isAns) h += chatRender(sp.body, t("chat.copyCode")); else work += `<div class="wtx">${chatRender(sp.body, t("chat.copyCode"))}</div>`; }
+        for (const c of m.tool_calls || []) {
+          const ri = S.msgs.findIndex((x, j) => j > i && x.role === "tool" && x.tool_call_id === c.id);
+          work += toolHtml(c, i, ri >= 0 ? S.msgs[ri] : null, ri);
+        }
+      }
+      if (m.error) h += `<p class="er">${chatEsc(m.error)}</p>`;
+      else if (m.stopped && !live) h += `<p class="mu">${chatEsc(t("chat.stopped"))}</p>`;
+    }
+    if (work) {
+      const open = !!first.wopen;
+      const wk = `<div class="wk${open ? " open" : ""}"><button type="button" class="tch wkh" data-wk="${g[0]}" aria-expanded="${open}">`
+        + `<span class="ti">${TICON.work}</span><span class="tv">${chatEsc(t("chat.worked"))}</span>`
+        + `<span class="chev" aria-hidden="true"></span></button>`
+        + (open ? `<div class="tth wkb">${work}</div>` : "") + `</div>`;
+      h = wk + h;
+    }
+    if (!live && tail) st = statLine(tail.stats);
+    return `<div class="cm a">${h ? `<div class="bb">${h}</div>` : ""}${st ? `<div class="st">${chatEsc(st)}</div>` : ""}</div>`;
+  }
+  function turns() {
+    const out = [];
+    S.msgs.forEach((m, i) => { if (m.role === "user" || !out.length || S.msgs[out[out.length - 1][0]].role === "user") out.push([i]); else out[out.length - 1].push(i); });
+    return out;
+  }
+  let frame = 0;
+  // each turn is one element; only a turn whose markup changed is replaced, so a live Working row keeps its animation
+  const tpl = document.createElement("template"), drawn = new WeakMap();
+  function patch(parts) {
+    parts.forEach((h, i) => {
+      const old = log.children[i];
+      if (old && drawn.get(old) === h) return;
+      tpl.innerHTML = h;
+      const el = tpl.content.firstElementChild;
+      drawn.set(el, h);
+      if (old) old.replaceWith(el); else log.appendChild(el);
+    });
+    while (log.children.length > parts.length) log.lastElementChild.remove();
+  }
+  function draw(follow = true) {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => {
+      const near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+      patch(S.msgs.length ? turns().map(msgHtml) : [`<p class="nil">${chatEsc(t("chat.empty"))}</p>`]);
+      if (follow && near) log.scrollTop = log.scrollHeight;
+      usage();
+    });
+  }
+  const key = () => get("basalt.key") || "";
+  const auth = () => key() ? { Authorization: `Bearer ${key()}` } : {};
+  // Salty needs the docs the server ships: without them its toggle is off and says why
+  let docsErr = "";
+  function probeDocs() {
+    fetch("api/docs/search?q=basalt", { headers: auth() }).then(async r => {
+      docsErr = r.status === 503 ? await r.json().then(j => (j.error || {}).message || "docs not found", () => "docs not found") : "";
+      if (root) chrome();
+    }, () => {});
+  }
+  const on = () => S.ctx && !docsErr;
+  async function getJson(url, signal) {
+    const r = await fetch(url, { headers: auth(), signal });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw Object.assign(new Error((j.error || {}).message || `HTTP ${r.status}`), { http: true });
+    return j;
+  }
+  // run one tool call: live_state here, the docs tools against the server; a failure is the result the model reads
+  async function runTool(c, signal) {
+    const a = chatToolArgs(c);
+    try {
+      if (a === null) return "Error: the arguments were not valid JSON";
+      if (c.function.name === "live_state") {
+        const cfg = await getJson("api/salty/config", signal).then(j => ({ entry: j.entry }), e => { if (e.name === "AbortError") throw e; return { error: e.message }; });
+        return chatLiveState(snapshot(), cfg);
+      }
+      if (c.function.name === "search_docs") return chatSearchText(await getJson(`api/docs/search?q=${encodeURIComponent(String(a.query ?? ""))}`, signal));
+      if (c.function.name === "read_doc") return (await getJson(`api/docs/read?path=${encodeURIComponent(String(a.path ?? ""))}${a.section ? `&section=${encodeURIComponent(String(a.section))}` : ""}`, signal)).content;
+      return `Error: unknown tool ${c.function.name}`;
+    } catch (e) {
+      if (e.name === "AbortError") throw e;
+      return `Error: ${e.message}`;
+    }
+  }
+  const saltyTokens = chatTokens(SALTY_PROMPT) + chatTokens(JSON.stringify(SALTY_TOOLS));
+  const kfmt = n => n >= 1e6 ? `${+(n / 1e6).toFixed(n % 1e6 ? 1 : 0)}M` : n >= 1e4 ? `${Math.round(n / 1e3)}K` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}K` : String(n);
+  function usage() {
+    const el = root && root.querySelector(".cu"); if (!el) return;
+    const max = chatSnapshotInput(BTBar.snapshot(), null, "").ctx;
+    let used = S.msgs.reduce((a, m) => a + chatTokens(m.content) + (m.tool_calls || []).reduce((n, c) => n + chatTokens(c.function.arguments), 0), 0) + chatTokens(S.draft || "");
+    if (on()) used += saltyTokens;
+    el.textContent = max ? `~${kfmt(used)} / ${kfmt(max)}` : used ? `~${kfmt(used)}` : "";
+  }
+  const clock = () => { const d = new Date(), p = x => String(x).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
+  const snapshot = () => chatSnapshot(chatSnapshotInput(BTBar.snapshot(), get("basalt.bench"), clock()));
+  function chrome() {
+    const th = root.querySelector("[data-think]"), tl = t(S.think ? "chat.thinkOn" : "chat.thinkOff");
+    th.title = tl; th.setAttribute("aria-label", tl);
+    th.setAttribute("aria-pressed", String(S.think));
+    root.querySelector("[data-send]").textContent = t(streaming ? "chat.stop" : "chat.send");
+    root.querySelector("[data-send]").classList.toggle("q", streaming);
+    const cx = root.querySelector("[data-ctx]"), cl = docsErr ? t("chat.ctxNoDocs", { reason: docsErr }) : t(S.ctx ? "chat.ctxOn" : "chat.ctxOff");
+    cx.title = cl; cx.setAttribute("aria-label", cl); cx.setAttribute("aria-pressed", String(on())); cx.disabled = !!docsErr;
+    const line = root.querySelector(".cx");
+    line.hidden = !on();
+    line.textContent = on() ? t("chat.ctxLine", { n: `~${saltyTokens >= 1000 ? `${(saltyTokens / 1000).toFixed(1)}k` : saltyTokens}` }) : "";
+    const model = BTBar.model();
+    root.querySelector(".mdl").textContent = model || t("chat.noModel");
+    usage();
+  }
+
+  // one streamed response into `m`: text, reasoning and tool_calls by index; resolves to how it ended
+  async function streamOnce(m, messages, signal, tools) {
+    const body = { model: BTBar.model(), stream: true, stream_options: { include_usage: true }, messages,
+      chat_template_kwargs: { enable_thinking: !!S.think } };
+    if (tools) body.tools = tools;
+    if (!S.think) body.reasoning_effort = "none";
+    const t0 = performance.now(), acc = [];
+    let first = 0, chunks = 0, usage = null, timings = null, end = 0, finish = null;
+    try {
+      const r = await fetch("v1/chat/completions", { method: "POST", signal,
+        headers: { "Content-Type": "application/json", ...auth() }, body: JSON.stringify(body) });
+      if (!r.ok || !r.body) {
+        const msg = await r.json().then(j => (j.error || {}).message, () => null);
+        throw new Error(msg || `HTTP ${r.status}`);
+      }
+      const reader = r.body.getReader(), dec = new TextDecoder();
+      const feed = chatFrames(d => {
+        if (!d) return;
+        if (d.usage) usage = d.usage;
+        if (d.timings) timings = d.timings;
+        const ch = d.choices && d.choices[0];
+        if (ch && ch.finish_reason) finish = ch.finish_reason;
+        const dl = ch && ch.delta;
+        if (!dl) return;
+        if (dl.tool_calls) chatToolDeltas(acc, dl.tool_calls);
+        const rc = dl.reasoning_content || dl.reasoning || "";
+        if (!rc && !dl.content && !dl.tool_calls) return;
+        if (!first) first = performance.now();
+        end = performance.now(); chunks++;
+        if (rc) m.reasoning += rc;
+        if (dl.content) m.content += dl.content;
+        draw();
+      });
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        feed(dec.decode(value, { stream: true }));
+      }
+    } finally {
+      const n = usage && usage.completion_tokens != null ? usage.completion_tokens : chunks;
+      const s = {};
+      if (n) s.tokens = n;
+      if (timings && timings.predicted_per_second > 0) s.rate = timings.predicted_per_second;
+      else if (first && end > first && n > 1) s.rate = (n - 1) / ((end - first) / 1000);
+      if (timings && timings.prompt_ms >= 0) s.ttft = timings.prompt_ms; else if (first) s.ttft = first - t0;
+      m.stats = Object.keys(s).length ? s : null;
+    }
+    return { finish, calls: chatCalls(acc) };
   }
 
   async function send() {
-    const text = $("#chat-text").value.trim();
-    const parts = [];
-    for (const a of attached) {
-      if (a.kind === "video") parts.push({ type: "video_url", video_url: { url: a.url }, max_frames: MAX_VIDEO_FRAMES });
-      else parts.push({ type: "image_url", image_url: { url: a.url } });
-    }
-    if (text) parts.push({ type: "text", text });
-    if (!parts.length || busy) return;
-    attached = []; drawThumbs();
-    $("#chat-text").value = "";
-    push("user", parts);
-    render(); store();
-    if (!await ensureLoaded()) return;
-    await run();
+    if (streaming) { ctl?.abort(); return; }
+    const model = BTBar.model(), text = ta.value.trim();
+    if (!text) return;
+    if (!model) return;
+    S.msgs.push({ role: "user", content: text });
+    ta.value = ""; S.draft = ""; resize();
+    streaming = true; ctl = new AbortController();
+    const signal = ctl.signal, salty = on();
+    streamingSalty = salty;
+    chrome(); draw();
+    await chatRun({ msgs: S.msgs, on: salty, max: SALTY_MAX_ROUNDS,
+      stream: (m, messages, last) => { draw(); return streamOnce(m, messages, signal, last ? undefined : chatTools(salty)); },
+      exec: c => runTool(c, signal), change: () => draw(),
+      capText: t("chat.toolsCap"), failText: e => t("chat.failed", { error: e.message }) });
+    streaming = false; streamingSalty = false; ctl = null;
+    save(); chrome(); draw();
   }
 
-  async function run() {
-    const a = new AbortController();
-    busy = a;
-    $("#chat-send").hidden = true; $("#chat-stop").hidden = false;
-    status("");
-    const body = { model: MODEL, messages: hist.map(({ role, content }) => ({ role, content })), stream: true, ...ctlValues() };    let reasoning = "", content = "", mono = "";
-    const m = { role: "assistant", content: [], reasoning: "", mono: "" };
-    hist.push(m);
-    render();
-    try {
-      const r = await fetch("/v1/chat/completions", {
-        method: "POST", signal: a.signal,
-        headers: { "Content-Type": "application/json", ...auth() },
-        body: JSON.stringify(body),
-      });
-      if (!r.ok) {
-        let msg = `HTTP ${r.status}`;
-        try { msg = (await r.json())?.error?.message || msg; } catch {}
-        throw new Error(msg);
-      }
-      const dec = new TextDecoder();
-      let buf = "";
-      for await (const chunk of stream(r.body)) {
-        buf += dec.decode(chunk, { stream: true });
-        let i;
-        while ((i = buf.indexOf("\n")) >= 0) {
-          const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
-          if (!line.startsWith("data:")) continue;
-          const data = line.slice(5).trim();
-          if (data === "[DONE]") continue;
-          let d; try { d = JSON.parse(data); } catch { continue; }
-          const delta = d.choices?.[0]?.delta || {};
-          if (delta.reasoning_content) reasoning += delta.reasoning_content;
-          if (delta.content) content += delta.content;
-          if (d.usage) mono = `prompt ${d.usage.prompt_tokens} · ответ ${d.usage.completion_tokens} токенов`;
-          m.reasoning = reasoning; m.mono = mono;
-          m.content = [{ type: "text", text: content }];
-          drawOpen(m);
-        }
-      }
-      m.reasoning = reasoning; m.mono = mono;
-      m.content = [{ type: "text", text: content }];
-      if (!content && !reasoning) m.content = [{ type: "text", text: "(пустой ответ)" }];
-    } catch (e) {
-      if (e.name === "AbortError") {
-        m.content = [{ type: "text", text: content + (content ? "\n\n" : "") + "⏹ остановлено" }];
-      } else {
-        m.content = [{ type: "text", text: content }];
-        status(`Ошибка: ${e.message}`, true);
-      }
-    } finally {
-      busy = null;
-      $("#chat-send").hidden = false; $("#chat-stop").hidden = true;
-      render(); store();
-    }
+  function resize() { ta.style.height = "auto"; ta.style.height = `${Math.min(ta.scrollHeight, 160)}px`; ta.style.overflowY = ta.scrollHeight > 160 ? "auto" : "hidden"; }
+  function setOpen(v) {
+    S.open = !!v; root.classList.toggle("open", S.open); root.inert = !S.open; save();
+    if (typeof BTBar !== "undefined") BTBar.refresh();
+    if (S.open) { probeDocs(); chrome(); draw(); setTimeout(() => ta.focus(), 0); }
   }
+  function newChat() { ctl?.abort(); S.msgs = []; S.draft = ""; ta.value = ""; resize(); save(); chrome(); draw(); ta.focus(); }
 
-  async function* stream(body) {
-    const reader = body.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) return;
-      yield value;
-    }
-  }
-
-  /* live redraw of the message being written: keep thinking open while it streams */
-  let openEl = null;
-  function drawOpen(m) {
-    const el = $("#chat-hist");
-    const last = el.lastElementChild;
-    if (!last) return render();
-    last.innerHTML = bubble(m);
-    const d = last.querySelector(".think");
-    if (d) { d.classList.add("open"); d.open = true; }
-    el.scrollTop = el.scrollHeight;
-  }
-
-  /* --- attachments ------------------------------------------------------ */
-  function drawThumbs() {
-    $("#chat-thumbs").innerHTML = attached.map((a, i) => a.kind === "video"
-      ? `<video class="thumb vid" src="${esc(a.url)}" muted preload="metadata" title="${esc(a.name)} — убрать" data-i="${i}"></video>`
-      : `<img class="thumb" src="${esc(a.url)}" alt="" title="убрать" data-i="${i}">`).join("");
-    $("#chat-thumbs").querySelectorAll(".thumb").forEach(el =>
-      el.addEventListener("click", () => { attached.splice(Number(el.dataset.i), 1); drawThumbs(); }));
-  }
-
-  function attach(files) {
-    for (const f of files) {
-      if (attached.length >= MAX_FILES) { status(`Не больше ${MAX_FILES} вложений в одном сообщении.`, true); break; }
-      const video = /^video\//.test(f.type);
-      if (video && !VIDEO_OK) { status("Сервер не читает видео (нет FFmpeg рядом с движком) — прикрепите изображение.", true); continue; }
-      if (f.size > MAX_ATTACH_BYTES) {
-        status(`Файл больше ${Math.round(MAX_ATTACH_BYTES / 1024 / 1024)} МиБ — уменьшите его.`, true);
-        continue;
-      }
-      const r = new FileReader();
-      r.onload = () => { attached.push({ url: r.result, kind: video ? "video" : "image", name: f.name }); drawThumbs(); };
-      r.readAsDataURL(f);
-    }
-  }
-
-  /* --- init ------------------------------------------------------------- */
-  async function init() {
-    const s = saved();
-    hist = Array.isArray(s.hist) ? s.hist : [];
-    fillCtl(s);
-    document.querySelectorAll(".chat-ctl input, .chat-ctl select").forEach(el => el.addEventListener("input", () => { syncOuts(); store(); }));
-    render();
-    try {
-      const r = await fetch("/v1/models", { cache: "no-store", headers: auth() });
-      const j = await r.json();
-      MODELS = j.data || [];
-      const savedModel = localStorage.getItem("basalt.chat.model") || "";
-      const pick = MODELS.find(m => m.id === savedModel) || MODELS[0] || {};
-      applyModel(pick);
-      fillPicker();
-    } catch { $("#chat-model").textContent = "(модель не отвечает)"; }
-
-    $("#chat-send").addEventListener("click", send);
-    $("#chat-text").addEventListener("keydown", e => {
-      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+  function build() {
+    root = document.createElement("aside");
+    root.id = "chat"; root.inert = true; root.setAttribute("aria-label", t("chat.title"));
+    root.innerHTML = `<div class="chd"><span class="mw"><span class="mdl"></span><span class="cx" hidden></span></span><span class="grow"></span>`
+      + `<button type="button" class="x nw" data-new aria-label="${chatEsc(t("chat.newChat"))}" title="${chatEsc(t("chat.newChat"))}"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>`
+      + `<button type="button" class="x" data-close aria-label="${chatEsc(t("chat.close"))}" title="${chatEsc(t("chat.close"))}"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
+      + `</div><div class="clog" role="log" aria-live="off"></div>`
+      + `<div class="cin"><div class="cbox"><textarea rows="1" aria-label="${chatEsc(t("chat.message"))}" placeholder="${chatEsc(t("chat.placeholder"))}"></textarea></div><button type="button" class="btn sm" data-send></button></div><div class="copt"><button type="button" class="tg" data-think aria-pressed="true"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a3 3 0 1 0-6 .1 4 4 0 0 0-2.5 5.8 4 4 0 0 0 .5 6.6A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 6 .1 4 4 0 0 1 2.5 5.8 4 4 0 0 1-.5 6.6A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/></svg><span>${chatEsc(t("chat.thinking"))}</span></button><button type="button" class="tg" data-ctx aria-pressed="false"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M19.48 9.21L22.11 10.72L22.11 13.76L19.48 15.27L16.85 13.76L16.85 10.72Z M15.74 15.69L18.37 17.20L18.37 20.24L15.74 21.75L13.12 20.24L13.12 17.20Z M8.26 15.69L10.88 17.20L10.88 20.24L8.26 21.75L5.63 20.24L5.63 17.20Z M4.52 9.21L7.15 10.72L7.15 13.76L4.52 15.27L1.89 13.76L1.89 10.72Z M8.26 2.73L10.88 4.24L10.88 7.28L8.26 8.79L5.63 7.28L5.63 4.24Z M15.74 2.73L18.37 4.24L18.37 7.28L15.74 8.79L13.12 7.28L13.12 4.24Z" stroke-linejoin="round"/><path d="M12.00 9.21L14.62 10.72L14.62 13.76L12.00 15.27L9.38 13.76L9.38 10.72Z" fill="currentColor" stroke-linejoin="round"/></svg><span>Salty</span></button><span class="grow"></span><span class="cu" title="${chatEsc(t("chat.ctxUse"))}"></span></div>`;
+    document.body.append(root);
+    log = root.querySelector(".clog"); ta = root.querySelector("textarea");
+    ta.value = S.draft || "";
+    ta.addEventListener("input", () => { S.draft = ta.value; save(); resize(); usage(); });
+    ta.addEventListener("keydown", e => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!streaming) send(); }
     });
-    $("#chat-stop").addEventListener("click", () => busy?.abort());
-    $("#chat-new").addEventListener("click", () => {
-      if (hist.length && !confirm("Очистить историю чата?")) return;
-      hist = []; store(); render(); status("");
+    root.addEventListener("click", e => {
+      const b = e.target.closest("button");
+      if (!b) return;
+      if (b.hasAttribute("data-send")) send();
+      else if (b.hasAttribute("data-close")) setOpen(false);
+      else if (b.hasAttribute("data-new")) newChat();
+      else if (b.hasAttribute("data-think")) { S.think = !S.think; save(); chrome(); }
+      else if (b.hasAttribute("data-ctx")) { if (!docsErr) { S.ctx = !S.ctx; save(); chrome(); } }
+      else if (b.dataset.tl != null) { const m = S.msgs[+b.dataset.tl]; if (m) { m.open = !m.open; save(); draw(false); } }
+      else if (b.dataset.th != null) { const m = S.msgs[+b.dataset.th]; if (m) { m.open = !m.open; save(); draw(false); } }
+      else if (b.dataset.wk != null) { const m = S.msgs[+b.dataset.wk]; if (m) { m.wopen = !m.wopen; save(); draw(false); } }
+      else if (b.hasAttribute("data-copy")) {
+        const txt = b.closest(".cc").querySelector("code").textContent;
+        BTBar.copy(txt).then(ok => { if (!ok) return; b.classList.add("ok"); setTimeout(() => b.classList.remove("ok"), 1200); });
+      }
     });
-    $("#chat-attach").addEventListener("click", () => $("#chat-file").click());
-    $("#chat-file").addEventListener("change", e => { attach(e.target.files); e.target.value = ""; });
-    $("#chat-pick")?.addEventListener("change", e => pickModel(e.target.value));
+    document.addEventListener("keydown", e => {
+      if (e.key !== "Escape" || !S.open) return;
+      setOpen(false);
+    });
+    resize();
+    probeDocs();
   }
-
-  window.basaltChat = { init };
-  if (document.readyState !== "loading") init();
-  else document.addEventListener("DOMContentLoaded", init);
+  // an interrupted stream in a stored copy is a stopped reply
+  S.msgs.forEach(m => { if (m.role === "assistant" && !m.stats && !m.error && !m.stopped && !m.content && !m.reasoning) m.stopped = true; });
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", build); else build();
+  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S };
 })();
